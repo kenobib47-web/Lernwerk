@@ -293,8 +293,49 @@ input[type="text"], input[type="number"] { min-height: 52px; }
     try { const raw = localStorage.getItem(KEY); if (raw) { const p = JSON.parse(raw); if (p && Array.isArray(p.sets)) return p; } } catch (e) {}
     return null;
   }
-  function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); return true; } catch (e) { return false; } }
-  const FULL_MSG = 'Der Speicher des Browsers ist voll, deshalb wurde nichts gespeichert. Wähle bei „Fragen“ 0 (nur Karten, das spart etwa die Hälfte), teile die Liste in mehrere Teile oder lösche alte Themen.';
+  /* Daten liegen in IndexedDB (groß, mehrere hundert MB). localStorage dient nur als Rückfall und zur Übernahme alter Daten. */
+  let booted = false, idbOK = true, dirty = false, saveTimer = null, queue = Promise.resolve(), lastOk = true;
+  const IDB_NAME = 'lernwerk', IDB_STORE = 'kv';
+  function idbOpen() {
+    return new Promise((res, rej) => {
+      if (!window.indexedDB) return rej(new Error('no idb'));
+      const r = indexedDB.open(IDB_NAME, 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore(IDB_STORE); };
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); r.onblocked = () => rej(new Error('blocked'));
+    });
+  }
+  async function idbLoad() {
+    try {
+      const db = await idbOpen();
+      return await new Promise((res, rej) => { const q = db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).get('state'); q.onsuccess = () => res(q.result || null); q.onerror = () => rej(q.error); });
+    } catch (e) { idbOK = false; return null; }
+  }
+  async function flush() {
+    if (!booted) return true;
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (!dirty) return lastOk;
+    dirty = false;
+    if (!idbOK) { try { localStorage.setItem(KEY, JSON.stringify(S)); lastOk = true; } catch (e) { lastOk = false; dirty = true; } return lastOk; }
+    try {
+      const db = await idbOpen();
+      await new Promise((res, rej) => { const tx = db.transaction(IDB_STORE, 'readwrite'); tx.objectStore(IDB_STORE).put(S, 'state'); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error || new Error('abort')); });
+      try { localStorage.removeItem(KEY); if (/mirror/.test(location.hash)) localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+      lastOk = true;
+    } catch (e) { lastOk = false; dirty = true; }
+    return lastOk;
+  }
+  const enqueue = () => { queue = queue.then(flush, flush); return queue; };
+  function save() {
+    dirty = true;
+    if (!booted) return true;
+    if (!idbOK) { try { localStorage.setItem(KEY, JSON.stringify(S)); dirty = false; return true; } catch (e) { return false; } }
+    if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; enqueue(); }, 300);
+    return true;
+  }
+  const saveAsync = () => { dirty = true; return enqueue(); };
+  document.addEventListener('visibilitychange', () => { if (document.hidden && booted && dirty) enqueue(); });
+  window.addEventListener('pagehide', () => { if (booted && dirty) enqueue(); });
+  const FULL_MSG = 'Der Speicher deines Geräts oder Browsers ist voll, deshalb wurde nichts gespeichert. Wähle bei „Fragen“ 0 (nur Karten, das spart etwa die Hälfte), teile die Liste in mehrere Teile oder lösche alte Themen.';
   function migrate() {
     let changed = false;
     S.sets = S.sets.map(function (s) {
@@ -629,12 +670,17 @@ const GEN2 = (function () {
   /* ---------- 1. Text gliedern ---------- */
   const ABBR = /\b(z\.\s?B|d\.\s?h|u\.\s?a|bzw|ca|Nr|usw|vgl|Dr|Prof|St|inkl|etc|ggf|evtl|sog|u\.\s?ä|z\.\s?T|v\.\s?Chr|n\.\s?Chr|Mio|Mrd|Abb|bspw|geb|gest|max|min|Hrsg|ff|i\.\s?d\.\s?R|e\.\s?V)\./gi;
   function splitSentences(par) {
-    let t = par.replace(ABBR, m => m.replace(/\./g, '§'));
-    t = t.replace(/(\d)\.(?=\d)/g, '$1§').replace(/(\d)\.(?=\s+(?:Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember|Jahrhundert|Jahrtausend))/g, '$1§').replace(/(\d)\.(?=\s+[a-zäöüß])/g, '$1§');
-    return t.split(/(?<=[.!?])\s+(?=[A-ZÄÖÜ"„\d(])/).map(s => s.replace(/§/g, '.').replace(/\s+/g, ' ').trim()).filter(Boolean);
+    let t = par.replace(ABBR, m => m.replace(/\./g, '\u0001'));
+    t = t.replace(/(\d)\.(?=\d)/g, '$1\u0001').replace(/(\d)\.(?=\s+(?:Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember|Jahrhundert|Jahrtausend))/g, '$1\u0001').replace(/(\d)\.(?=\s+[a-zäöüß])/g, '$1\u0001');
+    return t.split(/(?<=[.!?])\s+(?=[A-ZÄÖÜ"„\d(\u00a7])/).map(s => s.replace(/\u0001/g, '.').replace(/\s+/g, ' ').trim()).filter(Boolean);
   }
   function prepare(text) {
     const rawLines = String(text).replace(/\r/g, '').split('\n').map(l => l.replace(/\[Dokument: .*?\]/, '').replace(/(\*\*|__|`)/g, '').replace(/\s+$/, ''));
+    const longL = rawLines.filter(l => l.trim().split(' ').length >= 5 && !/^#/.test(l.trim()));
+    const punctL = longL.filter(l => /[.!?]$/.test(l.trim()));
+    if (longL.length >= 4 && punctL.length / longL.length < 0.25) {
+      for (let i = 0; i < rawLines.length; i++) { const l = rawLines[i].trim(); if (l.split(' ').length >= 5 && !/^#/.test(l) && !/[.!?:;,]$/.test(l) && /^([-*•–]\s+|\d+[.)]\s+)?[A-ZÄÖÜ]/.test(l)) rawLines[i] = l + '.'; }
+    }
     const sents = [], gloss = [], headings = [];
     let sec = '', buf = [];
     const pushSents = (str, bullet) => {
@@ -1274,26 +1320,49 @@ const GEN2 = (function () {
     }
     sel.sort((a, b) => a - b);
     const bestOther = sel.find(i => i !== 0);
-    const short = S[0].t + (bestOther != null ? ' ' + S[bestOther].t : '');
-    return { cards: cards, quiz: quiz, summary: { short: short, points: sel.map(i => S[i].t) }, sentences: S.map(s => s.t), stats: { items: items.length } };
+    const gl = (X.gloss || []).map(g => g.term + ': ' + g.expl + '.');
+    const short = S.length ? S[0].t + (bestOther != null ? ' ' + S[bestOther].t : '') : gl.slice(0, 2).join(' ');
+    return { cards: cards, quiz: quiz, summary: { short: short, points: S.length ? sel.map(i => S[i].t) : gl.slice(0, 7) }, sentences: S.map(s => s.t), stats: { items: items.length } };
   }
   return { generate: generate, _prepare: prepare };
 })();
 
 
+  // Letzte Sicherung: nichts Überlanges, nichts Doppeltes, jede Frage hat genau 4 verschiedene Antworten
+  function sanitizeSet(r) {
+    if (!r || r.error) return r;
+    const seenQ = {}, seenC = {};
+    r.quiz = (r.quiz || []).filter(q => {
+      if (!q || !q.q || /(§|Art\.|Nr\.|Abs\.)\s*_{3,}/.test(q.q) || q.q.length > 230 || !Array.isArray(q.options) || q.options.length !== 4) return false;
+      const o = q.options.map(x => String(x).trim().toLowerCase());
+      if (new Set(o).size !== 4 || q.options.some(x => !String(x).trim() || String(x).length > 110)) return false;
+      if (!(q.answer >= 0 && q.answer < 4)) return false;
+      const k = normKey(q.q) + '|' + o[q.answer]; if (seenQ[k]) return false; seenQ[k] = 1; return true;
+    });
+    r.cards = (r.cards || []).filter(c => {
+      if (!c || !c.q || !c.a || /(§|Art\.|Nr\.|Abs\.)\s*_{3,}/.test(c.q) || String(c.q).length > 260 || String(c.a).length > 340) return false;
+      const k = normKey(c.q) + '|' + normKey(c.a); if (seenC[k]) return false; seenC[k] = 1; return true;
+    });
+    return r;
+  }
   function localAnalyze(text, nC, nQ) {
     const voc = parseVocab(text); if (voc) return vocabAnalyze(voc);
     const clean0 = String(text).replace(/^\[Dokument: .*\]$/gm, '');
     let r2 = null;
     try { r2 = GEN2.generate(clean0, nC, nQ); } catch (e) { r2 = null; }
-    const v1 = localAnalyzeV1(text, nC, nQ);
-    if (!r2 || !r2.cards || r2.cards.length < 4) return v1;
+    const v1 = sanitizeSet(localAnalyzeV1(text, nC, nQ));
+    if (v1.error === undefined && !v1.cards.length && !v1.quiz.length) v1.error = 'Aus diesem Text konnte ich keine guten Karten oder Fragen bilden. Nimm einen Text mit vollständigen Sätzen.';
+    if (!r2 || !r2.cards || r2.cards.length < 3) return v1;
+    r2 = sanitizeSet(r2);
     let quiz = r2.quiz.slice(), cards = r2.cards;
     if (!v1.error && quiz.length < Math.min(nQ, 10)) {
       const seen = {}; quiz.forEach(q => { seen[normKey(q.q)] = 1; });
       (v1.quiz || []).forEach(q => { if (quiz.length < nQ && !seen[normKey(q.q)]) { seen[normKey(q.q)] = 1; quiz.push(q); } });
     }
-    const note = cards.length < nC ? 'Aus diesem Text ließen sich ' + cards.length + ' gute Karten bilden. Für mehr Karten braucht es einen längeren Text.' : '';
+    const parts = [];
+    if (cards.length < nC) parts.push(cards.length + ' gute Karten');
+    if (quiz.length < nQ) parts.push(quiz.length + ' gute Quizfragen');
+    const note = parts.length ? 'Aus diesem Text ließen sich ' + parts.join(' und ') + ' bilden. Für mehr braucht es einen längeren Text mit vollständigen Sätzen.' : '';
     return { title: v1.title || titleOf(text, sentencesOf(clean0)), summary: r2.summary, cards: cards, quiz: quiz, note: note };
   }
   function localAnalyzeV1(text, nC, nQ) {
@@ -1930,7 +1999,9 @@ const GEN2 = (function () {
       case 'pr-check': {
         if (!pr || pr.fb || !it) return; const inp = document.getElementById('pr-input'); const typed = inp ? inp.value.trim() : '';
         if (!typed) { if (inp) inp.focus(); return; }
-        const res = prCheck(typed, it.a); pr.fb = { res: res, typed: typed }; prRecord(res !== 'no', it); break;
+        const res = prCheck(typed, it.a); pr.fb = { res: res, typed: typed }; prRecord(res !== 'no', it);
+        if (res !== 'no' && it.i != null && d.cards[it.i]) { d.known = d.known || {}; if (!d.known[it.i]) { d.known[it.i] = true; save(); } }
+        break;
       }
       case 'pr-skip': if (pr && !pr.fb && it) { pr.fb = { res: 'no', typed: '' }; prRecord(false, it); } break;
       case 'pr-override': if (pr && pr.fb && pr.fb.res === 'no') { pr.fb.res = 'part'; pr.score++; pr.missed.pop(); } break;
@@ -2002,7 +2073,8 @@ const GEN2 = (function () {
     const ok = p.sets.filter(t => t && typeof t === 'object' && t.id && typeof t.title === 'string');
     if (!ok.length) return 'In der Sicherung wurden keine Themen gefunden.';
     ok.forEach(t => {
-      const i = S.sets.findIndex(x => x.id === t.id);
+      const SAMPLE = 'Sonnensystem (Beispiel)';
+      const i = S.sets.findIndex(x => x.id === t.id || (t.title === SAMPLE && x.title === SAMPLE));
       if (i >= 0) S.sets[i] = t; else S.sets.push(t);
     });
     migrate(); fc = null; qz = null; save();
@@ -2130,9 +2202,9 @@ const GEN2 = (function () {
     const d = deckOf(set);
     return '<div class="stack">' + flashHTML() + deckBarHTML(set, d) + quizHTML(d) + '</div>';
   }
-  function startQuiz(d) {
-    qz = { deckId: d.id, i: 0, score: 0, picked: null, finished: false,
-      run: shuffle(d.quiz).map(q => ({ q: q.q, opts: shuffle(q.options), right: q.options[q.answer], why: q.why || '' })) };
+  function startQuiz(d, again) {
+    qz = { deckId: d.id, i: 0, score: 0, picked: null, finished: false, wrong: [], partial: !!again,
+      run: again ? shuffle(again).map(w => ({ q: w.q, opts: shuffle(w.opts), right: w.right, why: w.why })) : shuffle(d.quiz).map(q => ({ q: q.q, opts: shuffle(q.options), right: q.options[q.answer], why: q.why || '' })) };
   }
   function quizHTML(d) {
     if (!d.quiz.length) return '<div class="panel empty"><h2>Kein Quiz</h2><p class="msg">Dieses Lernset hat keine Quizfragen.</p></div>';
@@ -2142,8 +2214,10 @@ const GEN2 = (function () {
       const pct = Math.round(qz.score / n * 100);
       const msg = pct === 100 ? 'Perfekt, alles richtig.' : pct >= 70 ? 'Gut gemacht.' : pct >= 40 ? 'Ein Anfang. Die Lernkarten helfen beim Festigen.' : 'Noch Luft nach oben. Probiere zuerst die Lernkarten.';
       return '<div class="panel stack" style="text-align:center;align-items:center"><div class="label" style="margin:0">Ergebnis</div><div class="score">' + qz.score + ' / ' + n + '</div><p class="lead">' + pct + ' % richtig. ' + msg + '</p>' +
-        (d.best != null ? '<p class="msg">Bestes Ergebnis: ' + d.best + ' / ' + n + '</p>' : '') + '</div>' +
-        '<button class="btn primary block" type="button" data-act="quiz-restart">Quiz neu starten</button>' +
+        (d.best != null && !qz.partial ? '<p class="msg">Bestes Ergebnis: ' + d.best + ' / ' + n + '</p>' : '') + '</div>' +
+        (qz.wrong.length ? '<div class="panel stack"><div class="label" style="margin:0">Das war falsch (' + qz.wrong.length + ')</div>' + qz.wrong.slice(0, 15).map(w => '<div><p style="margin:0 0 4px;font-weight:600">' + esc(w.q).replace(/\n/g, '<br>') + '</p><p class="msg" style="margin:0">Richtig: <b>' + esc(w.right) + '</b>' + (w.chosen ? ' · Deine Antwort: ' + esc(w.chosen) : '') + '</p></div>').join('<hr style="border:0;border-top:1px solid var(--line, rgba(128,128,128,.25));width:100%">') + '</div>' +
+          '<button class="btn primary block" type="button" data-act="quiz-wrong">Nur die falschen Fragen wiederholen</button>' : '') +
+        '<button class="btn' + (qz.wrong.length ? '' : ' primary') + ' block" type="button" data-act="quiz-restart">Alle Fragen neu starten</button>' +
         '<button class="btn block" type="button" data-act="tab" data-tab="cards">Zu den Lernkarten</button>';
     }
     const r = qz.run[qz.i], pct2 = Math.round(qz.i / n * 100), picked = qz.picked;
@@ -2286,7 +2360,7 @@ const GEN2 = (function () {
     const topic = { id: uid(), v: 4, title: str(ui.draft.title) || r.title || 'Neues Thema', created: Date.now(), text: full, docs: ui.draft.docs.length ? ui.draft.docs.slice() : ['Eingefügter Text'], summary: r.summary, decks: decks, deckId: decks[0].id, chat: [] };
     const prevActive = S.activeId;
     S.sets.unshift(topic); S.activeId = topic.id;
-    if (!save()) { S.sets.shift(); S.activeId = prevActive; ui.build = { busy: false, msg: FULL_MSG, err: true, ctl: null, stop: false }; render(); return; }
+    if (!(await saveAsync())) { S.sets.shift(); S.activeId = prevActive; ui.build = { busy: false, msg: FULL_MSG, err: true, ctl: null, stop: false }; render(); return; }
     ui.draft = { title: '', text: '', docs: [], msg: '', err: false }; ui.form = newForm();
     ui.build = { busy: false, msg: '', err: false, ctl: null, stop: false };
     fc = null; qz = null; ui.picked = {}; openTopic(topic.id); ui.flash = r.note || ''; render(); goTop();
@@ -2317,7 +2391,7 @@ const GEN2 = (function () {
     const fresh = (r.blocks && r.blocks.length > 1) ? r.blocks.map(b => mkDeck(b.name, b.cards, b.quiz)) : [mkDeck(form.name || ('Lernset ' + (set.decks.length + 1)), r.cards, r.quiz)];
     const prevDeck = set.deckId;
     fresh.forEach(d => set.decks.push(d)); set.deckId = fresh[0].id; ui.picked[set.id] = true;
-    if (!save()) { set.decks = set.decks.filter(d => fresh.indexOf(d) < 0); set.deckId = prevDeck; ui.build = { busy: false, msg: FULL_MSG, err: true, ctl: null, stop: false }; render(); return; }
+    if (!(await saveAsync())) { set.decks = set.decks.filter(d => fresh.indexOf(d) < 0); set.deckId = prevDeck; ui.build = { busy: false, msg: FULL_MSG, err: true, ctl: null, stop: false }; render(); return; }
     ui.form = newForm(); ui.build = { busy: false, msg: '', err: false, ctl: null, stop: false };
     fc = null; qz = null; ui.view = 'study'; ui.tab = fresh.length > 1 ? 'summary' : (fresh[0].cards.length ? 'cards' : 'quiz'); ui.flash = r.note || ''; render(); goTop();
   }
@@ -2484,15 +2558,16 @@ const GEN2 = (function () {
       case 'qskip': if (qz && !qz.finished && qz.picked === null && qz.run.length - qz.i > 1) { qz.run.push(qz.run.splice(qz.i, 1)[0]); render(); } break;
       case 'cards-reset': { const d = set && deckOf(set); if (d) { d.known = {}; fc = null; save(); render(); } break; }
       case 'pick':
-        if (qz && qz.picked === null) { const k = +b.dataset.k, r = qz.run[qz.i]; qz.picked = k; if (r.opts[k] === r.right) qz.score++; render(); }
+        if (qz && qz.picked === null) { const k = +b.dataset.k, r = qz.run[qz.i]; qz.picked = k; if (r.opts[k] === r.right) qz.score++; else qz.wrong.push({ q: r.q, opts: r.opts, right: r.right, why: r.why, chosen: r.opts[k] }); render(); }
         break;
       case 'next': {
         const d = set && deckOf(set);
         if (!qz) break;
         if (qz.i + 1 < qz.run.length) { qz.i++; qz.picked = null; }
-        else { qz.finished = true; if (d && (d.best == null || qz.score > d.best)) { d.best = qz.score; save(); } }
+        else { qz.finished = true; if (d && !qz.partial && (d.best == null || qz.score > d.best)) { d.best = qz.score; save(); } }
         render(); goTop(); break;
       }
+      case 'quiz-wrong': { const d = set && deckOf(set); if (d && qz && qz.wrong.length) { startQuiz(d, qz.wrong.slice()); render(); goTop(); } break; }
       case 'quiz-restart': { const d = set && deckOf(set); if (d) { startQuiz(d); render(); goTop(); } break; }
       case 'chat-send': { const ci = document.getElementById('chat-in'); sendChat(ci ? ci.value : ui.chat.draft); break; }
       case 'chat-ask': sendChat(b.dataset.q); break;
@@ -2541,7 +2616,16 @@ const GEN2 = (function () {
     }
   });
 
-  render();
+  if (/mirror/.test(location.hash)) window.__lw = { localAnalyze: localAnalyze, localAnalyzeV1: localAnalyzeV1, GEN2: GEN2 };
+  (async function boot() {
+    let v = null;
+    try { v = await Promise.race([idbLoad(), new Promise(r => setTimeout(() => { idbOK = false; r(null); }, 3000))]); } catch (e) { idbOK = false; }
+    if (v && Array.isArray(v.sets)) { S = v; migrate(); }
+    booted = true; if (!v) dirty = true;
+    if (dirty) enqueue();
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+    render();
+  })();
 
   (async function () {
     try {
