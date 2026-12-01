@@ -174,6 +174,13 @@ input[type="text"], input[type="number"] { min-height: 52px; }
 .msg { margin: 0; font-size: 15px; color: var(--muted); overflow-wrap: anywhere; }
 .msg.err { color: var(--bad); font-weight: 600; }
 .setrow { display: flex; flex-direction: column; gap: 12px; }
+.grp { border: 1px solid var(--line); border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 12px; background: var(--surface); }
+.grp-h { display: flex; align-items: center; gap: 10px; width: 100%; background: none; border: 0; padding: 4px 0; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.grp-h b { font-size: 18px; overflow-wrap: anywhere; flex: 1; min-width: 0; }
+.grp-h span.arr { color: var(--muted); width: 16px; display: inline-block; }
+.grp .btn { white-space: nowrap; }
+.grp-body { display: flex; flex-direction: column; gap: 12px; }
+.gsel { width: 100%; box-sizing: border-box; font: inherit; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
 .setrow.active { border-color: var(--accent); }
 .setrow h3 { font-size: 18px; overflow-wrap: anywhere; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; }
@@ -401,11 +408,14 @@ input[type="text"], input[type="number"] { min-height: 52px; }
       s.v = 4;
       return s;
     });
+    if (!Array.isArray(S.groups)) { S.groups = []; }
+    S.groups = S.groups.filter(g => g && g.id && typeof g.name === 'string');
+    S.sets.forEach(t => { if (t.gid && !S.groups.some(g => g.id === t.gid)) { delete t.gid; changed = true; } });
     if (!S.sets.some(s => s.id === S.activeId)) S.activeId = S.sets.length ? S.sets[0].id : null;
     if (changed) save();
   }
   S = load();
-  if (!S) { const sm = sampleTopic(); S = { sets: [sm], activeId: sm.id }; save(); }
+  if (!S) { const sm = sampleTopic(); S = { sets: [sm], activeId: sm.id, groups: [] }; save(); }
   migrate();
 
   /* ---------- Zustand ---------- */
@@ -1827,6 +1837,8 @@ const GEN2 = (function () {
     const v = String(e.val || '').replace(/\s+/g, ' ').trim().slice(0, 80);
     if (!v) { ui.edit = null; render(); return; }
     if (e.kind === 'topic') { const t = S.sets.find(x => x.id === e.id); if (t) t.title = v; }
+    else if (e.kind === 'group') { const g = S.groups.find(x => x.id === e.id); if (g) g.name = v; }
+    else if (e.kind === 'newgroup') { const g = { id: uid(), name: v, open: true }; S.groups.push(g); const t = e.id && S.sets.find(x => x.id === e.id); if (t) t.gid = g.id; }
     else { const t = active(); const d = t && t.decks.find(x => x.id === e.id); if (d) d.name = v; }
     ui.edit = null; save(); render();
   }
@@ -2076,16 +2088,36 @@ const GEN2 = (function () {
   const flashHTML = () => ui.flash ? '<div class="panel"><p class="msg">' + esc(ui.flash) + '</p></div>' : '';
 
   /* Themenliste */
+  function topicRowHTML(s) {
+    const on = s.id === S.activeId, sure = ui.delId === s.id;
+    const cards = s.decks.reduce((a, d) => a + d.cards.length, 0), quiz = s.decks.reduce((a, d) => a + d.quiz.length, 0);
+    const opts = '<option value="">Ohne Oberthema</option>' + S.groups.map(g => '<option value="' + g.id + '"' + (s.gid === g.id ? ' selected' : '') + '>' + esc(g.name) + '</option>').join('') + '<option value="__new">+ Neues Oberthema …</option>';
+    return '<div class="panel setrow' + (on ? ' active' : '') + '">' + nameHTML('topic', s.id, s.title, 'h3') +
+      '<div class="chips"><span class="chip">' + plural(Math.max(1, (s.docs || []).length), 'Dokument', 'Dokumente') + '</span><span class="chip">' + plural(s.decks.length, 'Lernset', 'Lernsets') + '</span><span class="chip">' + cards + ' Karten</span><span class="chip">' + quiz + ' Fragen</span></div>' +
+      (ui.edit && ui.edit.kind === 'newgroup' && ui.edit.id === s.id ? '<div class="label" style="margin:0">Name des neuen Oberthemas</div>' + nameHTML('newgroup', s.id, '', 'span') : '<select class="gsel" data-gmove="' + s.id + '" aria-label="Oberthema wählen">' + opts + '</select>') +
+      '<div class="row"><button class="btn primary small" type="button" data-act="open" data-id="' + s.id + '">Öffnen</button>' + renBtn('topic', s.id) +
+      '<button class="btn small' + (sure ? ' bad' : '') + '" type="button" data-act="del" data-id="' + s.id + '">' + (sure ? 'Wirklich löschen?' : 'Löschen') + '</button></div></div>';
+  }
   function topicsHTML() {
-    if (!S.sets.length) return '<div class="stack"><div class="panel empty"><h2>Noch kein Thema</h2><button class="btn primary" type="button" data-act="go-import">Thema erstellen</button></div>' + backupHTML() + '</div>';
-    return '<div class="stack">' + S.sets.map(s => {
-      const on = s.id === S.activeId, sure = ui.delId === s.id;
-      const cards = s.decks.reduce((a, d) => a + d.cards.length, 0), quiz = s.decks.reduce((a, d) => a + d.quiz.length, 0);
-      return '<div class="panel setrow' + (on ? ' active' : '') + '">' + nameHTML('topic', s.id, s.title, 'h3') +
-        '<div class="chips"><span class="chip">' + plural(Math.max(1, (s.docs || []).length), 'Dokument', 'Dokumente') + '</span><span class="chip">' + plural(s.decks.length, 'Lernset', 'Lernsets') + '</span><span class="chip">' + cards + ' Karten</span><span class="chip">' + quiz + ' Fragen</span></div>' +
-        '<div class="row"><button class="btn primary small" type="button" data-act="open" data-id="' + s.id + '">Öffnen</button>' + renBtn('topic', s.id) +
-        '<button class="btn small' + (sure ? ' bad' : '') + '" type="button" data-act="del" data-id="' + s.id + '">' + (sure ? 'Wirklich löschen?' : 'Löschen') + '</button></div></div>';
-    }).join('') + backupHTML() + '</div>';
+    if (!S.sets.length && !S.groups.length) return '<div class="stack"><div class="panel empty"><h2>Noch kein Thema</h2><button class="btn primary" type="button" data-act="go-import">Thema erstellen</button></div>' + backupHTML() + '</div>';
+    const top = '<div class="row"><button class="btn small" type="button" data-act="grp-new">+ Oberthema</button></div>' +
+      (ui.edit && ui.edit.kind === 'newgroup' && ui.edit.id === '' ? '<div class="panel stack"><div class="label" style="margin:0">Name des neuen Oberthemas</div>' + nameHTML('newgroup', '', '', 'span') + '</div>' : '');
+    const groups = S.groups.map(g => {
+      const ts = S.sets.filter(t => t.gid === g.id), open = g.open !== false, sure = ui.delGid === g.id;
+      const cards = ts.reduce((a, t) => a + t.decks.reduce((b, d) => b + d.cards.length, 0), 0);
+      const head = ui.edit && ui.edit.kind === 'group' && ui.edit.id === g.id
+        ? '<div class="stack" style="gap:8px">' + nameHTML('group', g.id, g.name, 'h3') + '</div>'
+        : '<button class="grp-h" type="button" data-act="grp-toggle" data-id="' + g.id + '" aria-expanded="' + open + '"><span class="arr">' + (open ? '▾' : '▸') + '</span><b>' + esc(g.name) + '</b><span class="chip">' + plural(ts.length, 'Thema', 'Themen') + '</span></button>';
+      return '<div class="grp">' + head + (open ?
+        '<div class="row"><button class="btn small" type="button" data-act="grp-newtopic" data-id="' + g.id + '">+ Thema</button>' + renBtn('group', g.id) +
+        '<button class="btn small' + (sure ? ' bad' : '') + '" type="button" data-act="grp-del" data-id="' + g.id + '">' + (sure ? 'Oberthema auflösen?' : 'Auflösen') + '</button></div>' +
+        (sure ? '<p class="msg">Die Themen bleiben erhalten und landen unter „Ohne Oberthema“.</p>' : '') +
+        '<div class="grp-body">' + (ts.length ? ts.map(topicRowHTML).join('') : '<p class="msg">Noch leer. Ordne Themen über „Oberthema wählen“ zu oder erstelle hier ein neues.</p>') + '</div>' : '') + '</div>';
+    }).join('');
+    const loose = S.sets.filter(t => !t.gid || !S.groups.some(g => g.id === t.gid));
+    return '<div class="stack">' + top + groups +
+      (loose.length ? (S.groups.length ? '<div class="label" style="margin:4px 0 0">Ohne Oberthema</div>' : '') + loose.map(topicRowHTML).join('') : '') +
+      backupHTML() + '</div>';
   }
   function backupHTML() {
     return '<div class="panel stack"><div class="label" style="margin:0">Sicherung</div>' +
@@ -2096,7 +2128,7 @@ const GEN2 = (function () {
       '<button class="btn small" type="button" data-act="bk-paste">Eingefügten Text einlesen</button>' +
       (ui.bkMsg ? '<p class="msg" style="' + (ui.bkErr ? 'color:var(--bad,#c0392b)' : '') + '">' + esc(ui.bkMsg) + '</p>' : '') + '<p class="msg" style="opacity:.7;font-size:12px">' + esc(storageStatus()) + '</p></div>';
   }
-  function backupJSON() { return JSON.stringify({ app: 'lernwerk', version: 1, exported: new Date().toISOString(), sets: S.sets, activeId: S.activeId }); }
+  function backupJSON() { return JSON.stringify({ app: 'lernwerk', version: 1, exported: new Date().toISOString(), sets: S.sets, groups: S.groups || [], activeId: S.activeId }); }
   async function backupDone(m) {
     ui.bkErr = !/eingelesen/.test(m); ui.bkMsg = m; render();
     if (ui.bkErr) return;
@@ -2110,6 +2142,8 @@ const GEN2 = (function () {
     if (!p || !Array.isArray(p.sets)) return 'Das ist keine gültige Sicherung.';
     const ok = p.sets.filter(t => t && typeof t === 'object' && t.id && typeof t.title === 'string');
     if (!ok.length) return 'In der Sicherung wurden keine Themen gefunden.';
+    if (!Array.isArray(S.groups)) S.groups = [];
+    if (Array.isArray(p.groups)) p.groups.forEach(g => { if (g && g.id && typeof g.name === 'string' && !S.groups.some(x => x.id === g.id)) S.groups.push({ id: g.id, name: g.name, open: true }); });
     ok.forEach(t => {
       const SAMPLE = 'Sonnensystem (Beispiel)';
       const i = S.sets.findIndex(x => x.id === t.id || (t.title === SAMPLE && x.title === SAMPLE));
@@ -2397,6 +2431,7 @@ const GEN2 = (function () {
     const decks = (r.blocks && r.blocks.length > 1) ? r.blocks.map(b => mkDeck(b.name, b.cards, b.quiz)) : [mkDeck(form.name || 'Lernset 1', r.cards, r.quiz)];
     const topic = { id: uid(), v: 4, title: str(ui.draft.title) || r.title || 'Neues Thema', created: Date.now(), text: full, docs: ui.draft.docs.length ? ui.draft.docs.slice() : ['Eingefügter Text'], summary: r.summary, decks: decks, deckId: decks[0].id, chat: [] };
     const prevActive = S.activeId;
+    { const ng = S.groups.find(g => g.id === ui.newGid); if (ng) { topic.gid = ng.id; ng.open = true; } ui.newGid = null; }
     S.sets.unshift(topic); S.activeId = topic.id;
     if (!(await saveAsync())) { S.sets.shift(); S.activeId = prevActive; ui.build = { busy: false, msg: FULL_MSG, err: true, ctl: null, stop: false }; render(); return; }
     ui.draft = { title: '', text: '', docs: [], msg: '', err: false }; ui.form = newForm();
@@ -2458,6 +2493,14 @@ const GEN2 = (function () {
     }).catch(() => { ui.bkErr = true; ui.bkMsg = 'Die Datei konnte nicht gelesen werden.'; render(); });
   });
 
+  document.addEventListener('change', e => {
+    const sel = e.target;
+    if (!sel || !sel.dataset || !sel.dataset.gmove) return;
+    const t = S.sets.find(x => x.id === sel.dataset.gmove); if (!t) return;
+    if (sel.value === '__new') { ui.edit = { kind: 'newgroup', id: t.id, val: '' }; render(); const inp = document.getElementById('ren-input'); if (inp) inp.focus(); return; }
+    if (sel.value) t.gid = sel.value; else delete t.gid;
+    save(); render();
+  });
   document.addEventListener('keydown', e => {
     if (e.target && e.target.id === 'pr-input' && e.key === 'Enter') { e.preventDefault(); prAct('pr-check', e.target); return; }
     if (!e.target || e.target.id !== 'ren-input') return;
@@ -2510,7 +2553,7 @@ const GEN2 = (function () {
         if (!set) { ui.view = 'import'; render(); return; }
         ui.view = 'study'; ui.tab = b.dataset.tab; ui.flash = ''; render();
         window.scrollTo(0, ui.tab === 'chat' ? document.body.scrollHeight : 0); break;
-      case 'go-sets': ui.edit = null; ui.view = 'sets'; ui.delId = null; ui.bkMsg = ''; render(); goTop(); break;
+      case 'go-sets': ui.edit = null; ui.delGid = null; ui.view = 'sets'; ui.delId = null; ui.bkMsg = ''; render(); goTop(); break;
       case 'bk-save': {
         ui.bkErr = false;
         try {
@@ -2532,7 +2575,14 @@ const GEN2 = (function () {
         const t = document.getElementById('bk-text');
         backupDone(importBackup(t ? t.value : '')); break;
       }
-      case 'go-import': ui.view = 'import'; render(); goTop(); break;
+      case 'go-import': ui.newGid = null; ui.view = 'import'; render(); goTop(); break;
+      case 'grp-new': ui.edit = { kind: 'newgroup', id: '', val: '' }; render(); { const inp = document.getElementById('ren-input'); if (inp) inp.focus(); } break;
+      case 'grp-toggle': { const g = S.groups.find(x => x.id === b.dataset.id); if (g) { g.open = g.open === false; save(); render(); } break; }
+      case 'grp-newtopic': ui.newGid = b.dataset.id; ui.view = 'import'; render(); goTop(); break;
+      case 'grp-del':
+        if (ui.delGid !== b.dataset.id) { ui.delGid = b.dataset.id; render(); return; }
+        S.sets.forEach(t => { if (t.gid === ui.delGid) delete t.gid; });
+        S.groups = S.groups.filter(g => g.id !== ui.delGid); ui.delGid = null; save(); render(); break;
       case 'back': ui.view = 'study'; ui.build.msg = ''; render(); goTop(); break;
       case 'open': openTopic(b.dataset.id); render(); goTop(); break;
       case 'del':
@@ -2563,7 +2613,7 @@ const GEN2 = (function () {
       case 'ren-start': {
         const k = b.dataset.kind, id = b.dataset.id;
         const tp = S.sets.find(x => x.id === (k === 'topic' ? id : (set && set.id)));
-        const cur = k === 'topic' ? (tp && tp.title) : (set && (set.decks.find(d => d.id === id) || {}).name);
+        const cur = k === 'topic' ? (tp && tp.title) : k === 'group' ? (S.groups.find(g => g.id === id) || {}).name : (set && (set.decks.find(d => d.id === id) || {}).name);
         ui.edit = { kind: k, id: id, val: cur || '' }; render();
         const inp = document.getElementById('ren-input'); if (inp) { inp.focus(); inp.select(); } break;
       }
