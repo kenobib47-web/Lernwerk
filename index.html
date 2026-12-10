@@ -572,7 +572,7 @@ input[type="text"], input[type="number"] { min-height: 52px; }
   const shortCell = c => c && c.length <= 60 && c.split(/\s+/).length <= 6;
   // Erkennt eine Tabelle mit Wort und Übersetzung pro Zeile. Gibt null zurück, wenn der Text keine ist.
   const vnorm = x => String(x).toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim().replace(/^(der|die|das|ein|eine|the|to|a|an|el|la|los|las|le|les|un|une|una|il|lo)\s+/, '');
-  function parseVocab(text) {
+  function parseVocabWords(text) {
     const lines = String(text || '').replace(/\r/g, '').split('\n').map(x => x.trim()).filter(x => x && x.indexOf(DOC_PREFIX) !== 0 && !/^[\s|:\-–—+=]+$/.test(x));
     if (lines.length < 4) return null;
     let best = null;
@@ -597,6 +597,80 @@ input[type="text"], input[type="number"] { min-height: 52px; }
     });
     if (pairs.length < 4) return null;
     return { pairs: pairs, head: head };
+  }
+  // Begriffsliste: kurzer Begriff, lange Erklärung (Tabelle Fachwort | Definition). Fortsetzungszeilen werden angehängt.
+  function parseGlossary(text) {
+    const raw = String(text || '').replace(/\r/g, '').split('\n').filter(x => x.trim() && x.indexOf(DOC_PREFIX) !== 0 && !/^[\s|:\-–—+=\t]+$/.test(x));
+    if (raw.length < 4) return null;
+    const SPL = [
+      l => l.split('\t').map(x => x.trim()),
+      l => l.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map(x => x.trim()),
+      l => { const m = /^(.+?)\s[–—-]\s(.+)$/.exec(l.trim()); return m ? [m[1].trim(), m[2].trim()] : [l.trim()]; }
+    ];
+    let bestRows = null, bestSi = 0;
+    SPL.forEach((sp, si) => {
+      const rows = []; let tot = 0;
+      raw.forEach(l => {
+        const c = sp(l).filter((x, i) => x || i < 1);
+        const cont = si < 2 && c.length >= 2 && !c[0] && c[1];
+        if (cont && rows.length) { rows[rows.length - 1].b += ' ' + c[1].trim(); return; }
+        const cells = sp(l).map(x => x.trim()).filter(Boolean);
+        if (cells.length >= 2 && cells[0].length <= 90 && cells[0].split(/\s+/).length <= 9 && cells[1].length >= 12) {
+          rows.push({ a: cells[0], b: cells.slice(1).join(' ').replace(/\s+/g, ' ').trim() });
+        }
+      });
+      if (!bestRows || rows.length > bestRows.length) { bestRows = rows; bestSi = si; }
+    });
+    if (!bestRows || bestRows.length < (bestSi < 2 ? 5 : 6) || bestRows.length < raw.length * (bestSi < 2 ? 0.4 : 0.7)) return null;
+    const seen = {}, pairs = [];
+    bestRows.forEach(r => {
+      const a = r.a.replace(/^\d{1,2}\s*[.)]\s*/, ''), k = vnorm(a);
+      if (!k || HEAD_RE.test(a.replace(/[:*]/g, '').trim()) || r.b.length > 900) return;
+      if (seen[k]) { seen[k].b += ' ' + r.b; return; }
+      seen[k] = { a: a, b: r.b }; pairs.push(seen[k]);
+    });
+    if (pairs.length < 4) return null;
+    return { gloss: true, pairs: pairs.map(p => ({ a: p.a, bs: [p.b], note: '' })), head: null };
+  }
+  function parseVocab(text) { return parseVocabWords(text) || parseGlossary(text); }
+  // Begriffsliste -> Karten (beide Richtungen) und Quiz mit Erklärungen als Antworten
+  function glossAnalyze(v, nameHint) {
+    const P = v.pairs.map(p => ({ t: p.a, d: p.bs[0] })), n = P.length;
+    const firstS = d => {
+      const m = d.split(/(?<=[.!?])\s+(?=[A-ZÄÖÜ])/)[0].replace(/[.!?]+$/, '');
+      if (m.length <= 150) return m;
+      const cut = m.slice(0, 150), i = Math.max(cut.lastIndexOf(','), cut.lastIndexOf(' '));
+      return cut.slice(0, i > 60 ? i : 150) + ' …';
+    };
+    const cards = [], quiz = [];
+    const order = shuffle(P.map((_, i) => i));
+    P.forEach((p, i) => {
+      cards.push({ kind: 'vokabel', q: p.t, a: p.d, full: p.t + ': ' + p.d });
+      if (p.d.length <= 280) cards.push({ kind: 'vokabel', q: p.d, a: p.t, full: p.t + ': ' + p.d });
+    });
+    const short = P.map(p => firstS(p.d));
+    const pickOthers = (i, pool, right) => {
+      const cand = pool.map((x, j) => ({ x: x, j: j, k: Math.abs(x.length - right.length) / 20 + Math.random() * 3 })).filter(o => o.j !== i && vnorm(o.x) !== vnorm(right)).sort((u, w) => u.k - w.k);
+      const out = [], seen = {}; seen[vnorm(right)] = 1;
+      cand.forEach(o => { const k = vnorm(o.x); if (out.length < 3 && !seen[k]) { seen[k] = 1; out.push(o.x); } });
+      return out;
+    };
+    order.forEach(i => {
+      const p = P[i];
+      const o1 = pickOthers(i, short, short[i]);
+      if (o1.length === 3) { const opts = shuffle(o1.concat([short[i]])); quiz.push({ q: 'Was bedeutet „' + p.t + '“?', options: opts, answer: opts.indexOf(short[i]), why: p.t + ': ' + p.d }); }
+      const terms = P.map(x => x.t);
+      const o2 = pickOthers(i, terms, p.t);
+      if (o2.length === 3) { const opts = shuffle(o2.concat([p.t])); quiz.push({ q: 'Welcher Begriff ist gemeint?\n„' + short[i] + '“', options: opts, answer: opts.indexOf(p.t), why: p.t + ': ' + p.d }); }
+    });
+    const qz = []; let lastT = '';
+    shuffle(quiz).forEach(q => qz.push(q));
+    return {
+      vocab: true, blocks: [{ name: '', cards: spreadOut(cards, c => vnorm(c.full)), quiz: qz }], cards: spreadOut(cards, c => vnorm(c.full)), quiz: qz,
+      title: nameHint || 'Fachbegriffe',
+      summary: { short: 'Begriffsliste mit ' + n + ' Fachbegriffen. Jeder Begriff wird in beide Richtungen abgefragt: Begriff zur Erklärung und Erklärung zum Begriff.', points: P.slice(0, 8).map(p => p.t + ': ' + firstS(p.d)) },
+      note: 'Begriffsliste erkannt: ' + n + ' Fachbegriffe, daraus ' + cards.length + ' Karten und ' + qz.length + ' Quizfragen (Begriff zur Erklärung und zurück).'
+    };
   }
   // Mischt so, dass dasselbe Wort (beide Richtungen) nie dicht hintereinander kommt
   function spreadOut(items, key) {
@@ -1614,7 +1688,7 @@ const GEN2 = (function () {
     return r;
   }
   function localAnalyze(text, nC, nQ) {
-    const voc = parseVocab(text); if (voc) return vocabAnalyze(voc);
+    const voc = parseVocab(text); if (voc) return voc.gloss ? glossAnalyze(voc) : vocabAnalyze(voc);
     const clean0 = String(text).replace(/^\[Dokument: .*\]$/gm, '');
     let r2 = null;
     try { r2 = GEN2.generate(clean0, nC, nQ); } catch (e) { r2 = null; }
