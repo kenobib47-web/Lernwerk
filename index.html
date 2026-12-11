@@ -605,7 +605,9 @@ input[type="text"], input[type="number"] { min-height: 52px; }
     const SPL = [
       l => l.split('\t').map(x => x.trim()),
       l => l.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map(x => x.trim()),
-      l => { const m = /^(.+?)\s[–—-]\s(.+)$/.exec(l.trim()); return m ? [m[1].trim(), m[2].trim()] : [l.trim()]; }
+      l => { const m = /^(.+?)\s[–—-]\s(.+)$/.exec(l.trim()); return m ? [m[1].trim(), m[2].trim()] : [l.trim()]; },
+      l => { const m = /^([^:]{2,70}):\s+(.{12,})$/.exec(l.trim()); return m ? [m[1].trim(), m[2].trim()] : [l.trim()]; },
+      l => l.split(/ {3,}/).map(x => x.trim())
     ];
     let bestRows = null, bestSi = 0;
     SPL.forEach((sp, si) => {
@@ -621,7 +623,16 @@ input[type="text"], input[type="number"] { min-height: 52px; }
       });
       if (!bestRows || rows.length > bestRows.length) { bestRows = rows; bestSi = si; }
     });
-    if (!bestRows || bestRows.length < (bestSi < 2 ? 5 : 6) || bestRows.length < raw.length * (bestSi < 2 ? 0.4 : 0.7)) return null;
+    // Eingefügte Word-Tabelle: Begriff und Erklärung stehen oft in getrennten, abwechselnden Zeilen
+    const alt = []; { const L = raw.map(x => x.trim()).filter(Boolean); let i = 0;
+      while (i < L.length - 1) {
+        const t = L[i], d = L[i + 1];
+        if (t.length <= 90 && t.split(/\s+/).length <= 9 && !/[.!?;]$/.test(t) && d.length >= 12 && d.length <= 900 && (d.length > t.length || /[.!?]$/.test(d))) { alt.push({ a: t, b: d }); i += 2; } else i++;
+      } }
+    const altOk = alt.length >= 8 && alt.length * 2 >= raw.length * 0.75;
+    const normOk = bestRows && bestRows.length >= (bestSi < 2 ? 5 : 6) && bestRows.length >= raw.length * (bestSi < 2 ? 0.4 : (bestSi === 2 ? 0.7 : 0.8));
+    if (!normOk && altOk) bestRows = alt;
+    else if (!normOk) return null;
     const seen = {}, pairs = [];
     bestRows.forEach(r => {
       const a = r.a.replace(/^\d{1,2}\s*[.)]\s*/, ''), k = vnorm(a);
